@@ -1,0 +1,18 @@
+[package]
+name = "arr360"
+version = "1.0.0"
+edition = "2021"
+description = "360arr — NZB360-class remote for SABnzbd/NZBGet/Sonarr/Radarr/Lidarr (VioletOS open app)"
+
+[lib]
+name = "arr360"
+path = "src/lib.rs"
+
+[[bin]]
+name = "arr360"
+path = "src/main.rs"
+
+[dependencies]
+violet.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
