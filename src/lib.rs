@@ -20,4 +20,4 @@ pub use config::{ClientError, ServiceConfig, ServiceKind, ServicesConfig};
 pub use nzbget::NzbGetClient;
 pub use probe::{probe_service, ProbeResult};
 pub use sab::SabClient;
-pub use transport::{NetTransport, Transport};
+pub use transport::{HttpBytesResponse, NetTransport, Transport};

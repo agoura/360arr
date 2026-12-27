@@ -134,6 +134,12 @@ pub struct LibraryItem {
     /// Radarr only: `movieFile.quality.quality.name` (e.g. "WEBDL-1080p")
     /// when the movie has a file. `None` for Sonarr/Lidarr and file-less movies.
     pub file_quality_name: Option<String>,
+    /// Best available community rating from the payload's `ratings`
+    /// object: the first source with a value > 0 in tmdb, imdb, tvdb,
+    /// trakt, tvMaze order (see [`parse_rating`]). `None` when the
+    /// payload carried no usable rating — the UI then omits the rating
+    /// badge entirely rather than guessing one.
+    pub rating: Option<f32>,
 }
 
 /// One Lidarr album (`GET /api/v1/album?artistId=<id>` — AlbumResource).
@@ -274,6 +280,29 @@ impl<T: Transport> ArrClient<T> {
             return Ok(Value::Null);
         }
         serde_json::from_str(&r.body).map_err(|e| ClientError::Parse(e.to_string()))
+    }
+
+    /// Mediacover URL for one library item: Sonarr/Radarr serve
+    /// `/api/v3/mediacover/{series|movie}/{id}/{poster|fanart}.jpg`,
+    /// Lidarr `/api/v1/mediacover/artist/{id}/...`.
+    pub fn mediacover_url(&self, id: i64, which: &str) -> String {
+        let coll = match self.kind {
+            ArrKind::Sonarr => "series",
+            ArrKind::Radarr => "movie",
+            ArrKind::Lidarr => "artist",
+        };
+        self.url(&format!("mediacover/{coll}/{id}/{which}.jpg"))
+    }
+
+    /// Fetch mediacover bytes with the service's X-Api-Key header.
+    /// A 404 is Ok(None) (e.g. Lidarr fanart often does not exist).
+    pub fn mediacover_bytes(&self, id: i64, which: &str) -> Result<Option<Vec<u8>>> {
+        let r = self.t.get_bytes(&self.mediacover_url(id, which), &self.headers())?;
+        if r.status == 404 {
+            return Ok(None);
+        }
+        check_status(r.status, &String::from_utf8_lossy(&r.body))?;
+        Ok(Some(r.body))
     }
 
     pub fn system_status(&self) -> Result<ArrSystemStatus> {
@@ -695,6 +724,24 @@ pub fn parse_calendar(kind: ArrKind, v: &Value) -> ArrCalendarEntry {
     }
 }
 
+/// Community rating from a Servarr `ratings` object, shaped
+/// `{"tmdb": {"value": 7.8, "votes": 123}, "imdb": {"value": 8.1}, ...}`
+/// (any subset of sources may be present). Sources are tried in tmdb,
+/// imdb, tvdb, trakt, tvMaze order; the first value > 0 wins. A missing
+/// object, missing sources, and zero/non-numeric values all yield
+/// `None` (unknown — never a fabricated rating).
+pub fn parse_rating(v: &Value) -> Option<f32> {
+    let ratings = v.get("ratings")?;
+    for key in ["tmdb", "imdb", "tvdb", "trakt", "tvMaze"] {
+        if let Some(n) = ratings.get(key).and_then(|r| r.get("value")).and_then(|x| x.as_f64()) {
+            if n > 0.0 {
+                return Some(n as f32);
+            }
+        }
+    }
+    None
+}
+
 pub fn parse_library_item(kind: ArrKind, v: &Value) -> LibraryItem {
     match kind {
         ArrKind::Sonarr => LibraryItem {
@@ -714,6 +761,7 @@ pub fn parse_library_item(kind: ArrKind, v: &Value) -> LibraryItem {
             external_id: int_or(&v["tvdbId"], 0).to_string(),
             custom_format_score: None,
             file_quality_name: None,
+            rating: parse_rating(v),
         },
         ArrKind::Radarr => LibraryItem {
             id: int_or(&v["id"], 0),
@@ -732,6 +780,7 @@ pub fn parse_library_item(kind: ArrKind, v: &Value) -> LibraryItem {
             external_id: int_or(&v["tmdbId"], 0).to_string(),
             custom_format_score: v.get("customFormatScore").map(|x| int_or(x, 0)),
             file_quality_name: v.get("movieFile").and_then(|f| f.get("quality")).and_then(|q| q.get("quality")).map(|q| str_or(&q["name"])).filter(|n| !n.is_empty()),
+            rating: parse_rating(v),
         },
         ArrKind::Lidarr => LibraryItem {
             id: int_or(&v["id"], 0),
@@ -747,6 +796,7 @@ pub fn parse_library_item(kind: ArrKind, v: &Value) -> LibraryItem {
             external_id: str_or(&v["foreignArtistId"]),
             custom_format_score: None,
             file_quality_name: None,
+            rating: parse_rating(v),
         },
     }
 }
@@ -934,5 +984,43 @@ mod tests {
         c.release_push(&rels[0]).unwrap();
         let push_body: Value = serde_json::from_str(&c.t.recorded()[1].body).unwrap();
         assert_eq!(push_body["guid"], "g1", "push must send the release object back verbatim");
+    }
+
+    #[test]
+    fn rating_prefers_tmdb_then_imdb_then_tvdb_trakt_tvmaze() {
+        let v: Value = serde_json::json!({"ratings": {"imdb": {"value": 8.1}, "tmdb": {"value": 7.8}}});
+        assert_eq!(parse_rating(&v), Some(7.8));
+        let v: Value = serde_json::json!({"ratings": {"tvdb": {"value": 8.9}, "imdb": {"value": 8.1}}});
+        assert_eq!(parse_rating(&v), Some(8.1));
+        let v: Value = serde_json::json!({"ratings": {"tvMaze": {"value": 6.4}, "trakt": {"value": 7.0}}});
+        assert_eq!(parse_rating(&v), Some(7.0));
+        let v: Value = serde_json::json!({"ratings": {"tvMaze": {"value": 6.4}}});
+        assert_eq!(parse_rating(&v), Some(6.4));
+    }
+
+    #[test]
+    fn rating_zero_and_missing_sources_are_none() {
+        let v: Value = serde_json::json!({"ratings": {"tmdb": {"value": 0}, "imdb": {"value": 0.0}}});
+        assert_eq!(parse_rating(&v), None);
+        let v: Value = serde_json::json!({"ratings": {}});
+        assert_eq!(parse_rating(&v), None);
+        let v: Value = serde_json::json!({"title": "No ratings object"});
+        assert_eq!(parse_rating(&v), None);
+        // A zero from an earlier source must not shadow a real later one.
+        let v: Value = serde_json::json!({"ratings": {"tmdb": {"value": 0}, "imdb": {"value": 8.4}}});
+        assert_eq!(parse_rating(&v), Some(8.4));
+    }
+
+    #[test]
+    fn library_item_carries_parsed_rating() {
+        let v: Value = serde_json::json!({"id": 3, "title": "The Show", "year": 2024, "monitored": true,
+            "status": "continuing", "tvdbId": 121361, "qualityProfileId": 1, "path": "/tv/The Show",
+            "ratings": {"tmdb": {"value": 7.8, "votes": 42}, "imdb": {"value": 8.0}}});
+        let item = parse_library_item(ArrKind::Sonarr, &v);
+        assert_eq!(item.rating, Some(7.8));
+        let v: Value = serde_json::json!({"id": 7, "title": "Some Movie", "year": 2026, "monitored": true,
+            "status": "released", "tmdbId": 555, "qualityProfileId": 1, "path": "/movies/Some Movie"});
+        let item = parse_library_item(ArrKind::Radarr, &v);
+        assert_eq!(item.rating, None);
     }
 }

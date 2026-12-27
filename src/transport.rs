@@ -39,8 +39,22 @@ impl std::fmt::Display for TransportError {
 }
 impl std::error::Error for TransportError {}
 
+/// One HTTP response with a raw byte body (for binary payloads such as
+/// mediacover JPEGs, which must not go through lossy UTF-8 conversion).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HttpBytesResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
 /// The narrow HTTP surface every service client needs.
 pub trait Transport {
+    /// GET a binary body. The default routes through `request` (correct for
+    /// text-shaped mocks); NetTransport overrides it with a true byte path.
+    fn get_bytes(&self, url: &str, headers: &[(String, String)]) -> Result<HttpBytesResponse, TransportError> {
+        let r = self.request("GET", url, headers, None)?;
+        Ok(HttpBytesResponse { status: r.status, body: r.body.into_bytes() })
+    }
     fn request(
         &self,
         method: &str,
@@ -81,6 +95,16 @@ impl Transport for NetTransport {
             return Ok(HttpResponse { status: r.status, body: r.text() });
         }
         plain_http(method, url, headers, body)
+    }
+
+    fn get_bytes(&self, url: &str, headers: &[(String, String)]) -> Result<HttpBytesResponse, TransportError> {
+        if url.starts_with("https://") {
+            let hs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let r = violet::http::request("GET", url, &hs, &[]).map_err(|e| TransportError::Unreachable(e.to_string()))?;
+            return Ok(HttpBytesResponse { status: r.status, body: r.body });
+        }
+        let (status, body) = plain_http_bytes("GET", url, headers, None)?;
+        Ok(HttpBytesResponse { status, body })
     }
 }
 
@@ -128,6 +152,77 @@ fn plain_http(
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).map_err(|e| TransportError::Unreachable(e.to_string()))?;
     parse_plain_response(&raw)
+}
+
+fn plain_http_bytes(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+) -> Result<(u16, Vec<u8>), TransportError> {
+    // Byte-exact twin of plain_http: same wire exchange, but the body is
+    // returned as raw bytes (chunked decoding already works on bytes).
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| TransportError::Invalid(format!("unsupported URL scheme in {url}")))?;
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h.to_string(), p.parse::<u16>().map_err(|_| TransportError::Invalid("bad port".into()))?),
+        None => (authority.to_string(), 80),
+    };
+    let mut stream = std::net::TcpStream::connect((host.as_str(), port))
+        .map_err(|e| TransportError::Unreachable(e.to_string()))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let payload = body.unwrap_or(&[]);
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if body.is_some() {
+        req.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).and_then(|_| stream.write_all(payload)).map_err(|e| TransportError::Unreachable(e.to_string()))?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).map_err(|e| TransportError::Unreachable(e.to_string()))?;
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| TransportError::Unreachable("malformed HTTP response".into()))?;
+    let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+    let mut lines = head.lines();
+    let status: u16 = lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| TransportError::Unreachable("malformed HTTP status line".into()))?;
+    let mut chunked = false;
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked") {
+                chunked = true;
+            }
+            if k.eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse().ok();
+            }
+        }
+    }
+    let body_bytes = &raw[split + 4..];
+    let decoded;
+    let out: &[u8] = if chunked {
+        decoded = decode_chunked(body_bytes);
+        &decoded
+    } else if let Some(n) = content_length {
+        &body_bytes[..n.min(body_bytes.len())]
+    } else {
+        body_bytes
+    };
+    Ok((status, out.to_vec()))
 }
 
 fn parse_plain_response(raw: &[u8]) -> Result<HttpResponse, TransportError> {

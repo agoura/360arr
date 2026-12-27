@@ -1,7 +1,7 @@
 [package]
 name = "arr360"
-version = "1.0.0"
-edition = "2021"
+version = "1.1.0"
+edition = "2024"
 description = "360arr — NZB360-class remote for SABnzbd/NZBGet/Sonarr/Radarr/Lidarr (VioletOS open app)"
 
 [lib]
